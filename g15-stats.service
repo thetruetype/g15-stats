@@ -1,0 +1,16 @@
+[Unit]
+Description=Stats, music and a clock on the Logitech G15 display
+
+[Service]
+ExecStart=/usr/local/lib/g15-stats/g15-stats
+Restart=on-failure
+RestartSec=5
+# Runs as the desktop user, to reach the music player and the sound.
+# install.sh fills in the name.
+User=@USER@
+SupplementaryGroups=input
+ProtectSystem=full
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

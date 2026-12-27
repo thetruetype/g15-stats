@@ -1,0 +1,28 @@
+# Settings for g15-stats. Changes take effect within a few seconds.
+
+# Pages in the order the round button shows them. The first one is the start page.
+pages = system, music, clock
+
+# Language on the display: en, sv or auto (the system's language)
+language = auto
+
+# Place for the weather, such as: Stockholm
+# With a country if needed: Paris, France. Empty means no weather.
+location =
+
+# Minutes
+pomodoro = 25
+break = 5
+
+# Play a sound when the timer ends: yes or no
+sound = yes
+
+# Volume of that sound, 0-100. Try it with: g15-stats --test-sound
+sound_volume = 50
+
+# Mbit/s or MB/s
+network_unit = Mbit/s
+
+# Up to three folders whose disks are shown, such as: /, /home
+# Empty means that they are found automatically.
+disks =

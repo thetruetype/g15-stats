@@ -1,0 +1,1130 @@
+#!/usr/bin/env python3
+"""System stats, music and a clock on the LCD of a Logitech G15 keyboard.
+
+The kernel module hid-lg-g15 handles keys and backlight but not the picture.
+This program sends it through /dev/hidraw*, 992 bytes per frame:
+  byte 0       report id 3
+  byte 1-31    zeros
+  byte 32-991  160x48 pixels in six bands; each byte is 8 vertical pixels with
+               the lowest bit at the top. Only the top 43 rows are visible.
+The five buttons below the display are read from the same device.
+"""
+import argparse
+import collections
+import ctypes
+import glob
+import json
+import os
+import queue
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+
+import g15_fonts
+
+WIDTH, HEIGHT, BANDS = 160, 43, 6
+HEADER = 32
+VENDOR = 0x046D
+PRODUCTS = {0xC222: "G15 v1", 0xC227: "G15 v2"}
+TICK = 0.25  # seconds between redraws
+
+CONFIG_PATH = os.path.expanduser("~/.config/g15-stats.conf")
+DEFAULTS = {
+    "pages": "system, music, clock",
+    "language": "auto",
+    "location": "",
+    "pomodoro": "25",
+    "break": "5",
+    "sound": "yes",
+    "sound_volume": "50",
+    "network_unit": "Mbit/s",
+    "disks": "",
+}
+
+SWEDISH = {
+    "Net": "Nät",
+    "Network": "Nätverk",
+    "No network": "Inget nätverk",
+    "free": "ledigt",
+    "No music playing": "Ingen musik spelas",
+    "Pause": "Paus",
+    "Stop": "Stopp",
+    "Resume": "Starta",
+    "Break": "Paus",
+    "Done!": "Klar!",
+    "Place not found": "Okänd ort",
+    "No weather": "Inget väder",
+    "Set location": "Ange ort",
+    "Clear": "Klart",
+    "Mostly clear": "Mest klart",
+    "Partly cloudy": "Halvklart",
+    "Overcast": "Mulet",
+    "Fog": "Dimma",
+    "Drizzle": "Duggregn",
+    "Freezing rain": "Underkylt",
+    "Light rain": "Lätt regn",
+    "Rain": "Regn",
+    "Heavy rain": "Kraftigt regn",
+    "Light snow": "Lätt snö",
+    "Snow": "Snö",
+    "Heavy snow": "Ymnig snö",
+    "Showers": "Regnskurar",
+    "Snow showers": "Snöbyar",
+    "Thunderstorm": "Åska",
+}
+DAYS = {"en": "Mon Tue Wed Thu Fri Sat Sun".split(),
+        "sv": "mån tis ons tor fre lör sön".split()}
+MONTHS = {"en": "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(),
+          "sv": "jan feb mar apr maj jun jul aug sep okt nov dec".split()}
+
+WEATHER = {  # WMO weather codes
+    0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Fog", 51: "Drizzle", 53: "Drizzle", 55: "Drizzle",
+    56: "Freezing rain", 57: "Freezing rain", 61: "Light rain", 63: "Rain",
+    65: "Heavy rain", 66: "Freezing rain", 67: "Freezing rain",
+    71: "Light snow", 73: "Snow", 75: "Heavy snow", 77: "Snow",
+    80: "Showers", 81: "Showers", 82: "Showers",
+    85: "Snow showers", 86: "Snow showers",
+    95: "Thunderstorm", 96: "Thunderstorm", 97: "Thunderstorm", 99: "Thunderstorm",
+}
+
+FONT = {  # 5x6 pixels, drawn enlarged
+    "0": "01110 10001 10001 10001 10001 01110",
+    "1": "00100 01100 00100 00100 00100 01110",
+    "2": "01110 10001 00010 00100 01000 11111",
+    "3": "11110 00001 01110 00001 00001 11110",
+    "4": "00010 00110 01010 10010 11111 00010",
+    "5": "11111 10000 11110 00001 00001 11110",
+    "6": "01110 10000 11110 10001 10001 01110",
+    "7": "11111 00001 00010 00100 01000 01000",
+    "8": "01110 10001 01110 10001 10001 01110",
+    "9": "01110 10001 10001 01111 00001 01110",
+    ":": "00000 00100 00000 00000 00100 00000",
+}
+
+ICONS = {  # 9x7 pixels
+    "previous": "100000100 100001100 100111100 101111100 100111100 100001100 100000100",
+    "next": "001000001 001100001 001111001 001111101 001111001 001100001 001000001",
+    "play": "001000000 001100000 001111000 001111100 001111000 001100000 001000000",
+    "pause": "001101100 001101100 001101100 001101100 001101100 001101100 001101100",
+    "sound": "000100000 001100100 111100010 111101010 111100010 001100100 000100000",
+    "muted": "000100000 001100000 111101010 111100100 111101010 001100000 000100000",
+}
+
+
+def log(message):
+    print(message, flush=True)
+
+
+# Drawing
+
+class Canvas:
+    def __init__(self):
+        self.px = [bytearray(WIDTH) for _ in range(HEIGHT)]
+
+    def rect(self, x, y, w, h, value=1):
+        left, right = max(0, x), min(WIDTH, x + w)
+        if left < right:
+            for row in self.px[max(0, y):max(0, y + h)]:
+                row[left:right] = bytes([value]) * (right - left)
+
+    def bitmap(self, x, y, rows, scale=1, value=1):
+        """Draws rows given as strings of 0 and 1."""
+        for r, bits in enumerate(rows):
+            for c, bit in enumerate(bits):
+                if bit == "1":
+                    self.rect(x + c * scale, y + r * scale, scale, scale, value)
+
+    def big(self, x, y, text, scale=2):
+        for char in text:
+            self.bitmap(x, y, FONT[char].split(), scale)
+            x += 6 * scale
+
+    def text(self, x, y, text, font=g15_fonts.LARGE, value=1):
+        advance = text_width("x", font)
+        for char in text:
+            if -advance < x < WIDTH:
+                for r, bits in enumerate(glyph(char, font)):
+                    for c in range(advance):
+                        if bits & (0x80 >> c) and 0 <= x + c < WIDTH:
+                            self.px[y + r][x + c] = value
+            x += advance
+
+    def text_right(self, x, y, text, font=g15_fonts.LARGE):
+        """Draws text whose last pixel column is just left of x."""
+        self.text(x - text_width(text, font), y, text, font)
+
+    def bar(self, x, y, w, h, percent):
+        self.rect(x, y, w, h)
+        self.rect(x + 1, y + 1, w - 2, h - 2, 0)
+        self.rect(x + 3, y + 3, round((w - 6) * max(0, min(100, percent)) / 100), h - 6)
+
+    def buttons(self, labels, selected=None):
+        """Labels for the four oblong buttons. A label is a text or an icon."""
+        self.rect(0, 34, WIDTH, 1)
+        for i, label in enumerate(labels):
+            left = 40 * i
+            on = i == selected
+            if on:
+                self.rect(left, 35, 40, 8)
+            if label in ICONS:
+                self.bitmap(left + 15, 36, ICONS[label].split())
+            else:
+                x = left + (40 - text_width(label, g15_fonts.SMALL)) // 2
+                self.text(x, 36, label, g15_fonts.SMALL, 0 if on else 1)
+
+    def invert(self):
+        for row in self.px:
+            row[:] = bytes(1 - v for v in row)
+
+    def report(self):
+        out = bytearray(HEADER + BANDS * WIDTH)
+        out[0] = 3
+        for y, row in enumerate(self.px):
+            base = HEADER + (y // 8) * WIDTH
+            for x, on in enumerate(row):
+                if on:
+                    out[base + x] |= 1 << (y % 8)
+        return bytes(out)
+
+    def ascii(self):
+        rows = self.px + [bytearray(WIDTH)]
+        return "\n".join(
+            "".join(" ▀▄█"[a + 2 * b] for a, b in zip(rows[y], rows[y + 1]))
+            for y in range(0, HEIGHT, 2))
+
+
+def glyph(char, font):
+    if char.isspace():
+        return b""
+    if char not in font:  # try the plain letter, such as s for ș
+        char = unicodedata.normalize("NFKD", char)[0]
+    return font.get(char, font["?"])
+
+
+def text_width(text, font=g15_fonts.LARGE):
+    return len(text) * (6 if font is g15_fonts.LARGE else 5)
+
+
+def clock_text(seconds):
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    if hours:
+        return f"{hours}:{rest // 60:02}:{rest % 60:02}"
+    return f"{rest // 60}:{rest % 60:02}"
+
+
+# Configuration
+
+class Config:
+    """The settings file, one "name = value" per line. Reread when it changes."""
+
+    def __init__(self, path=CONFIG_PATH):
+        self.path = path
+        self.stamp = None
+        self.values = dict(DEFAULTS)
+        self.reload()
+
+    def reload(self):
+        """Returns True if the file has changed since the last call."""
+        try:
+            stat = os.stat(self.path)
+            stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except OSError:
+            stamp = None
+        if stamp == self.stamp:
+            return False
+        self.stamp = stamp
+        self.values = dict(DEFAULTS)
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except (OSError, UnicodeDecodeError) as error:
+            if stamp:
+                log(f"Cannot read {self.path}: {error}")
+            return True
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, equals, value = line.partition("=")
+            name = name.strip().lower()
+            if equals and name in DEFAULTS:
+                self.values[name] = value.strip()
+            else:
+                log(f"Ignoring unknown setting: {line}")
+        return True
+
+    def __getitem__(self, name):
+        return self.values[name]
+
+    def items(self, name):
+        return [v.strip() for v in self.values[name].split(",") if v.strip()]
+
+    def minutes(self, name):
+        try:
+            value = float(self.values[name].replace(",", "."))
+            if 0 < value <= 24 * 60:
+                return value
+        except ValueError:
+            pass
+        return float(DEFAULTS[name])
+
+    @property
+    def sound_volume(self):
+        """0-100, on the same scale as the desktop's volume slider."""
+        try:
+            return max(0, min(100, float(self.values["sound_volume"].rstrip("% ").replace(",", "."))))
+        except ValueError:
+            return float(DEFAULTS["sound_volume"])
+
+    @property
+    def sound(self):
+        return self.values["sound"].lower() not in ("no", "off", "false", "0")
+
+    @property
+    def language(self):
+        value = self.values["language"].lower()
+        if value == "auto":
+            for line in read_text("/etc/locale.conf").splitlines():
+                if line.startswith("LANG="):
+                    value = line[5:].strip('"')[:2]
+        return "sv" if value == "sv" else "en"
+
+    def tr(self, text):
+        return SWEDISH.get(text, text) if self.language == "sv" else text
+
+
+# Measurements
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def read_int(path):
+    try:
+        return int(read_text(path))
+    except ValueError:
+        return None
+
+
+def cpu_times():
+    with open("/proc/stat") as f:
+        # user nice system idle iowait irq softirq steal (guest is part of user)
+        t = [int(v) for v in f.readline().split()[1:9]]
+    return sum(t), t[3] + t[4]
+
+
+def cpu_percent(before, after):
+    total = after[0] - before[0]
+    idle = after[1] - before[1]
+    return 100 * (total - idle) / total if total > 0 else 0
+
+
+def ram_percent():
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            key, value = line.split(":")
+            info[key] = int(value.split()[0])
+    return 100 * (1 - info["MemAvailable"] / info["MemTotal"])
+
+
+def hwmon_temperature(names, sysfs="/sys/class/hwmon"):
+    """The highest first sensor among chips with one of the given names."""
+    found = [read_int(f"{d}/temp1_input") for d in glob.glob(f"{sysfs}/hwmon*")
+             if read_text(f"{d}/name") in names]
+    found = [t / 1000 for t in found if t is not None]
+    return max(found, default=None)
+
+
+class Nvidia:
+    """Reads the GPU through NVML, which comes with NVIDIA's driver."""
+
+    RETRY = 10  # seconds; the driver may load after this service at boot
+
+    def __init__(self):
+        self.lib = self.handle = None
+        self.next_try = 0
+
+    def connect(self):
+        if self.handle is None and time.monotonic() >= self.next_try:
+            self.next_try = time.monotonic() + self.RETRY
+            try:
+                self.lib = self.lib or ctypes.CDLL("libnvidia-ml.so.1")
+            except OSError:
+                return False
+            handle = ctypes.c_void_p()
+            if (self.lib.nvmlInit_v2() == 0
+                    and self.lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) == 0):
+                self.handle = handle
+        return self.handle is not None
+
+    def percent(self):
+        if not self.connect():
+            return None
+        usage = (ctypes.c_uint * 2)()  # gpu, memory
+        if self.lib.nvmlDeviceGetUtilizationRates(self.handle, usage) != 0:
+            self.handle = None
+            return None
+        return usage[0]
+
+    def temperature(self):
+        if not self.connect():
+            return None
+        value = ctypes.c_uint()
+        if self.lib.nvmlDeviceGetTemperature(self.handle, 0, ctypes.byref(value)) != 0:
+            return None
+        return value.value
+
+
+class Amd:
+    """Reads the GPU from the kernel's amdgpu module."""
+
+    def __init__(self, pci):
+        self.pci = pci
+
+    def card(self):
+        # The card with the most memory of its own, so that a separate graphics
+        # card wins over the graphics inside the processor.
+        cards = [(read_int(f"{d}/mem_info_vram_total") or 0, d)
+                 for d in glob.glob(f"{self.pci}/*") if os.path.exists(f"{d}/gpu_busy_percent")]
+        return max(cards)[1] if cards else None
+
+    def percent(self):
+        card = self.card()
+        return read_int(f"{card}/gpu_busy_percent") if card else None
+
+    def temperature(self):
+        card = self.card()
+        return hwmon_temperature(("amdgpu",), f"{card}/hwmon") if card else None
+
+
+def find_gpu(pci="/sys/bus/pci/devices"):
+    for device in glob.glob(f"{pci}/*"):
+        if (read_text(f"{device}/vendor") == "0x10de"
+                and read_text(f"{device}/class").startswith("0x03")):
+            return Nvidia()
+    return Amd(pci)
+
+
+def network_interface(route="/proc/net/route"):
+    """The interface with the default route, or None."""
+    routes = [line.split() for line in read_text(route).splitlines()[1:]]
+    routes = [(int(r[6]), r[0]) for r in routes if r[1] == r[7] == "00000000"]
+    return min(routes)[1] if routes else None
+
+
+def find_disks(mounts="/proc/mounts"):
+    """Mount points of local disks, one per disk, the shortest path of each."""
+    disks = {}
+    for line in read_text(mounts).splitlines():
+        device, path, kind = line.split()[:3]
+        if device.startswith("/dev/") and kind not in ("vfat", "squashfs", "iso9660"):
+            path = path.replace("\\040", " ")
+            if device not in disks or len(path) < len(disks[device]):
+                disks[device] = path
+    return sorted(disks.values(), key=lambda p: (len(p), p))
+
+
+def size_text(size):
+    for unit in ("B", "kB", "MB", "GB"):
+        if size < 1000:
+            return f"{size:.0f} {unit}"
+        size /= 1000
+    return f"{size:.1f} TB"
+
+
+# Pages
+
+class SystemPage:
+    """CPU, RAM and GPU, or temperatures, network or disks."""
+
+    def __init__(self, config, interval=1.0):
+        self.config = config
+        self.interval = interval
+        self.view = 0
+        self.gpu = find_gpu()
+        self.usage = (0, ram_percent(), None)
+        self.cpu_before = cpu_times()
+        self.interface = None
+        self.net_before = None
+        self.net = (0, 0)  # bytes per second down, up
+        self.history = collections.deque([0] * 60, maxlen=60)
+        self.disks = []
+        self.disks_read = None
+        self.next_sample = time.monotonic() + interval
+
+    def update(self, _visible):
+        now = time.monotonic()
+        if now < self.next_sample:
+            return
+        self.next_sample = now + self.interval
+        after = cpu_times()
+        self.usage = cpu_percent(self.cpu_before, after), ram_percent(), self.gpu.percent()
+        self.cpu_before = after
+        self.sample_network(now)
+
+    def sample_network(self, now):
+        name = network_interface()
+        stats = f"/sys/class/net/{name}/statistics"
+        after = (now, read_int(f"{stats}/rx_bytes") or 0, read_int(f"{stats}/tx_bytes") or 0)
+        if name and name == self.interface:
+            elapsed = after[0] - self.net_before[0]
+            self.net = tuple(max(0, after[i] - self.net_before[i]) / elapsed for i in (1, 2))
+        else:
+            self.net = (0, 0)
+        self.interface, self.net_before = name, after
+        self.history.append(sum(self.net))
+
+    def press(self, button):
+        self.view = button
+
+    def draw(self, canvas):
+        canvas.buttons(["CPU", "Temp", self.config.tr("Net"), "Disk"], self.view)
+        (self.draw_usage, self.draw_temperatures, self.draw_network, self.draw_disks)[self.view](canvas)
+
+    def draw_usage(self, canvas):
+        for y, label, value in zip((0, 11, 22), ("CPU", "RAM", "GPU"), self.usage):
+            canvas.text(1, y, label)
+            canvas.bar(26, y, 96, 10, value or 0)
+            number = "--" if value is None else max(0, min(100, round(value)))
+            canvas.text_right(WIDTH, y, f"{number}%")
+
+    def draw_temperatures(self, canvas):
+        rows = (("CPU", hwmon_temperature(("k10temp", "zenpower", "coretemp"))),
+                ("GPU", self.gpu.temperature()),
+                ("SSD", hwmon_temperature(("nvme",))))
+        for y, (label, value) in zip((0, 11, 22), rows):
+            canvas.text(1, y, label)
+            canvas.bar(26, y, 96, 10, value or 0)
+            canvas.text_right(WIDTH, y, "--°C" if value is None else f"{value:.0f}°C")
+
+    def draw_network(self, canvas):
+        if not self.interface:
+            canvas.text(1, 11, self.config.tr("No network"))
+            return
+        bits = self.config["network_unit"].lower() != "mb/s"
+        unit = "Mbit/s" if bits else "MB/s"
+        for y, arrow, value in zip((0, 11), "↓↑", self.net):
+            value = value * (8 if bits else 1) / 1e6
+            number = f"{value:.0f}" if value >= 100 else f"{value:.1f}"
+            canvas.text(1, y, f"{arrow}{number:>5} {unit}")
+        canvas.text(1, 22, self.interface[:15])
+        top = max(max(self.history), 125_000)
+        for i, value in enumerate(self.history):
+            height = round(31 * value / top)
+            canvas.rect(99 + i, 32 - height, 1, height)
+        canvas.rect(98, 32, 62, 1)
+
+    def draw_disks(self, canvas):
+        now = time.monotonic()
+        paths = self.config.items("disks") or find_disks()
+        if self.disks_read is None or now - self.disks_read > 10 or len(self.disks) != len(paths[:3]):
+            self.disks_read = now
+            self.disks = []
+            for path in paths[:3]:
+                try:
+                    s = os.statvfs(path)
+                    used = (s.f_blocks - s.f_bfree) * s.f_frsize
+                    free = s.f_bavail * s.f_frsize
+                    self.disks.append((path, 100 * used / max(1, used + free), size_text(free)))
+                except OSError:
+                    self.disks.append((path, 0, "--"))
+        for y, (path, percent, free) in zip((0, 11, 22), self.disks):
+            canvas.text(1, y, path if path == "/" else os.path.basename(path)[:8])
+            canvas.bar(52, y, 60, 10, percent)
+            canvas.text_right(WIDTH, y, free)
+
+
+def run_command(*command, timeout=3, env=None):
+    """Output of a command, or None if it failed."""
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout, env=env)
+        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+class Player:
+    """The music player in the user's session, reached through MPRIS on D-Bus.
+
+    Commands take a few milliseconds and can hang with the player, so they run
+    in a thread of their own. The state is replaced as a whole when it changes.
+    """
+
+    PREFIX = "org.mpris.MediaPlayer2."
+    OBJECT = "/org/mpris/MediaPlayer2"
+
+    def __init__(self):
+        self.state = None  # None: no player
+        self.muted = False
+        self.name = None
+        self.commands = queue.Queue()
+        self.visible = False
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        while True:
+            try:
+                self.commands.get(timeout=1)()
+            except queue.Empty:
+                pass
+            if self.visible:
+                self.poll()
+
+    def show(self, visible):
+        if visible and not self.visible:
+            self.commands.put(lambda: None)  # poll right away
+        self.visible = visible
+
+    @staticmethod
+    def bus(*args):
+        out = run_command("busctl", "--user", "--json=short", *args)
+        try:
+            return json.loads(out)["data"][0] if out else None
+        except (ValueError, KeyError, IndexError, TypeError):
+            return None
+
+    def call(self, method):
+        if self.name:
+            run_command("busctl", "--user", "call", self.name, self.OBJECT,
+                        "org.mpris.MediaPlayer2.Player", method)
+
+    def press(self, button):
+        if button == 3:
+            self.commands.put(lambda: run_command(
+                "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"))
+        else:
+            method = ("Previous", "PlayPause", "Next")[button]
+            self.commands.put(lambda: self.call(method))
+
+    def poll(self):
+        self.muted = "MUTED" in (run_command("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@") or "")
+        names = self.bus("call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                         "org.freedesktop.DBus", "ListNames") or []
+        best = None
+        for name in names:
+            if not name.startswith(self.PREFIX) or name == self.PREFIX + "playerctld":
+                continue
+            props = self.bus("call", name, self.OBJECT, "org.freedesktop.DBus.Properties",
+                             "GetAll", "s", "org.mpris.MediaPlayer2.Player")
+            if not isinstance(props, dict):
+                continue
+            state = self.parse(props)
+            # A playing one first, then the one shown before, then any paused.
+            rank = (state["status"] == "Playing", name == self.name, state["status"] == "Paused")
+            if best is None or rank > best[0]:
+                best = (rank, name, state)
+        self.name, self.state = best[1:] if best else (None, None)
+
+    @staticmethod
+    def parse(props):
+        def value(source, key, default):
+            found = source.get(key, {}).get("data", default)
+            return found if isinstance(found, type(default)) else default
+
+        meta = value(props, "Metadata", {})
+        return {
+            "status": value(props, "PlaybackStatus", ""),
+            "title": value(meta, "xesam:title", ""),
+            "artist": ", ".join(str(a) for a in value(meta, "xesam:artist", [])),
+            "length": value(meta, "mpris:length", 0) / 1e6,
+            "position": value(props, "Position", 0) / 1e6,
+            "read": time.monotonic(),
+        }
+
+
+class MusicPage:
+    def __init__(self, config):
+        self.config = config
+        self.player = Player()
+        self.track = None
+        self.track_start = 0
+
+    def update(self, visible):
+        self.player.show(visible)
+
+    def press(self, button):
+        self.player.press(button)
+
+    def draw(self, canvas):
+        state = self.player.state
+        playing = bool(state) and state["status"] == "Playing"
+        canvas.buttons(["previous", "pause" if playing else "play", "next",
+                        "muted" if self.player.muted else "sound"])
+        if not state or not (state["title"] or state["artist"]):
+            canvas.text(1, 11, self.config.tr("No music playing"))
+            return
+        now = time.monotonic()
+        if (state["title"], state["artist"]) != self.track:
+            self.track = state["title"], state["artist"]
+            self.track_start = now
+        for y, text in zip((0, 11), self.track):
+            self.scroll(canvas, y, text, now - self.track_start)
+        position = state["position"] + (now - state["read"] if playing else 0)
+        length = state["length"]
+        if length > 0:
+            position = min(position, length)
+            left, right = clock_text(position), clock_text(length)
+            canvas.text(1, 24, left, g15_fonts.SMALL)
+            canvas.text_right(WIDTH, 24, right, g15_fonts.SMALL)
+            x = text_width(left, g15_fonts.SMALL) + 4
+            width = WIDTH - 3 - text_width(right, g15_fonts.SMALL) - x
+            canvas.rect(x, 27, width, 1)
+            canvas.rect(x, 26, round(width * position / length), 3)
+
+    @staticmethod
+    def scroll(canvas, y, text, elapsed):
+        """Text that is too long waits two seconds and then rolls to the left."""
+        width = text_width(text)
+        if width <= WIDTH:
+            canvas.text(0, y, text)
+            return
+        period = width + 30
+        offset = int(max(0, elapsed - 2) / TICK) * 4 % period
+        canvas.text(-offset, y, text)
+        canvas.text(period - offset, y, text)
+
+
+class PlaceNotFound(Exception):
+    pass
+
+
+class Weather:
+    """Current weather from Open-Meteo, fetched in a thread of its own."""
+
+    INTERVAL, RETRY = 15 * 60, 60
+
+    def __init__(self, config):
+        self.config = config
+        self.text = None  # (temperature, description, place) once fetched
+        self.error = None
+        self.location = None
+        self.place = None
+        self.wake = threading.Event()
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        while True:
+            self.wake.clear()
+            wait = None
+            if self.config["location"]:
+                try:
+                    self.fetch(self.config["location"])
+                    self.error, wait = None, self.INTERVAL
+                except PlaceNotFound as error:
+                    self.text, self.error = None, "Place not found"
+                    log(f"Weather: {error}")
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    if self.error is None:
+                        log(f"Weather: {error}")
+                    self.error, wait = "No weather", self.RETRY
+            else:
+                self.text = None
+                if self.error != "Set location":
+                    log(f"Weather: no location set in {self.config.path}")
+                self.error = "Set location"
+            self.wake.wait(wait)
+
+    @staticmethod
+    def get(url, **query):
+        request = urllib.request.Request(f"{url}?{urllib.parse.urlencode(query)}",
+                                         headers={"User-Agent": "g15-stats"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+
+    def fetch(self, location):
+        if location != self.location:
+            self.text = None
+            found = self.get("https://geocoding-api.open-meteo.com/v1/search",
+                             name=location, count=1, language=self.config.language).get("results")
+            if not found:
+                raise PlaceNotFound(f"no place called {location}")
+            self.place, self.location = found[0], location
+            log("Weather for " + ", ".join(
+                self.place[k] for k in ("name", "admin1", "country") if k in self.place))
+        now = self.get("https://api.open-meteo.com/v1/forecast",
+                       latitude=self.place["latitude"], longitude=self.place["longitude"],
+                       current="temperature_2m,weather_code")["current"]
+        self.text = (f"{round(now['temperature_2m'])}°C",
+                     WEATHER.get(now["weather_code"], ""), self.place["name"])
+
+
+def boot_time():
+    """Seconds since boot. Unlike time.monotonic() it runs during suspend."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+class Timer:
+    """A countdown. A pomodoro is followed by a break."""
+
+    def __init__(self):
+        self.stop()
+
+    def stop(self):
+        self.name = None  # None: not in use
+        self.ends = 0
+        self.paused = None  # seconds left while paused
+
+    def start(self, name, minutes):
+        self.name, self.ends, self.paused = name, boot_time() + 60 * minutes, None
+
+    def left(self):
+        return self.paused if self.paused is not None else self.ends - boot_time()
+
+    def add_minute(self):
+        if self.name is None:
+            self.start("Timer", 1)
+        elif self.paused is not None:
+            self.paused += 60
+        else:
+            self.ends += 60
+
+    def toggle(self):
+        if self.name is None:
+            return
+        if self.paused is None:
+            self.paused = max(0, self.left())
+        else:
+            self.ends, self.paused = boot_time() + self.paused, None
+
+    def expired(self):
+        return self.name is not None and self.paused is None and self.left() <= 0
+
+
+SOUND = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+
+
+def play_sound(volume):
+    """Plays the timer's sound once. Returns False if that failed."""
+    # Volume sliders are cubic while pw-play takes a linear factor. The locale
+    # decides whether pw-play reads a decimal point or comma.
+    return run_command("pw-play", f"--volume={(volume / 100) ** 3:.4f}", SOUND,
+                       timeout=10, env={**os.environ, "LC_ALL": "C"}) is not None
+
+
+class ClockPage:
+    ALARM = 30  # seconds of flashing
+
+    def __init__(self, config):
+        self.config = config
+        self.weather = Weather(config)
+        self.timer = Timer()
+        self.alarm_until = 0
+
+    def update(self, _visible):
+        if self.timer.expired():
+            self.alarm_until = time.monotonic() + self.ALARM
+            if self.timer.name == "Pomodoro":
+                self.timer.start("Break", self.config.minutes("break"))
+            else:
+                self.timer.stop()
+            if self.config.sound:
+                threading.Thread(target=self.play, daemon=True).start()
+
+    def play(self):
+        for _ in range(3):
+            if not self.alarming or not play_sound(self.config.sound_volume):
+                return
+
+    @property
+    def alarming(self):
+        return time.monotonic() < self.alarm_until
+
+    def silence(self):
+        self.alarm_until = 0
+
+    def press(self, button):
+        if button == 0:
+            self.timer.start("Pomodoro", self.config.minutes("pomodoro"))
+        elif button == 1:
+            self.timer.add_minute()
+        elif button == 2:
+            self.timer.toggle()
+        else:
+            self.timer.stop()
+
+    def hold(self, button):
+        if button == 1:
+            self.timer.add_minute()
+
+    def draw(self, canvas):
+        tr, language = self.config.tr, self.config.language
+        now = time.localtime()
+        canvas.big(0, 1, time.strftime("%H:%M", now), 3)
+        weather = self.weather.text
+        if weather:
+            canvas.text(96, 0, weather[0])
+            canvas.text(96, 12, tr(weather[1]), g15_fonts.SMALL)
+        elif self.weather.error:
+            canvas.text(96, 12, tr(self.weather.error)[:13], g15_fonts.SMALL)
+        day, month = DAYS[language][now.tm_wday], MONTHS[language][now.tm_mon - 1]
+        canvas.text(1, 23, f"{day} {now.tm_mday} {month}")
+        if self.alarming and self.timer.name is None:
+            canvas.text_right(WIDTH, 23, tr("Done!"))
+        elif self.timer.name:
+            # Rounded up, so that 25 minutes start at 25:00 and end at 0:00.
+            left = clock_text(-(-self.timer.left() // 1))
+            canvas.text_right(WIDTH, 23, f"{tr(self.timer.name)} {left}")
+        elif weather:
+            canvas.text_right(WIDTH, 23, weather[2][:15])
+        canvas.buttons(["Pomo", "+1 min", tr("Resume" if self.timer.paused is not None else "Pause"),
+                        tr("Stop")])
+        if self.alarming and int(time.monotonic() * 2) % 2:
+            canvas.invert()
+
+
+# The program
+
+class App:
+    HOLD = 0.6  # seconds before a held button repeats
+
+    def __init__(self, config, interval=1.0):
+        self.config = config
+        self.all_pages = {"system": SystemPage(config, interval), "music": MusicPage(config),
+                          "clock": ClockPage(config)}
+        self.clock = self.all_pages["clock"]
+        self.next_reload = 0
+        self.held = {}  # button: when it went down
+        self.set_pages()
+        self.current = self.names[0]
+
+    def set_pages(self):
+        chosen = [name.lower() for name in self.config.items("pages")]
+        for name in chosen:
+            if name not in self.all_pages:
+                log(f"Unknown page: {name}")
+        self.names = ([name for name in dict.fromkeys(chosen) if name in self.all_pages]
+                      or list(self.all_pages))
+        if getattr(self, "current", None) not in self.names:
+            self.current = self.names[0]
+
+    @property
+    def page(self):
+        return self.all_pages[self.current]
+
+    def buttons(self, down):
+        """Takes the set of buttons that are down: 0 is the round one."""
+        now = time.monotonic()
+        for button in sorted(down - self.held.keys()):
+            self.held[button] = now
+            if self.clock.alarming:
+                self.clock.silence()
+            elif button == 0:
+                self.current = self.names[(self.names.index(self.current) + 1) % len(self.names)]
+            else:
+                self.page.press(button - 1)
+        for button in self.held.keys() - down:
+            del self.held[button]
+
+    def update(self):
+        now = time.monotonic()
+        if now >= self.next_reload:
+            self.next_reload = now + 2
+            if self.config.reload():
+                self.set_pages()
+                self.clock.weather.wake.set()
+        for button, since in self.held.items():
+            if button and now - since > self.HOLD and hasattr(self.page, "hold"):
+                self.page.hold(button - 1)
+        was_alarming = self.clock.alarming
+        for page in self.all_pages.values():
+            page.update(page is self.page)
+        if self.clock.alarming and not was_alarming:
+            self.current = "clock"
+
+    def draw(self):
+        canvas = Canvas()
+        self.page.draw(canvas)
+        return canvas
+
+
+def parse_buttons(data):
+    """The set of pressed display buttons in an input report, or None."""
+    if len(data) == 9 and data[0] == 2:  # v1
+        return ({0} if data[8] & 0x80 else set()) | {i + 1 for i in range(4) if data[i + 2] & 0x80}
+    if len(data) == 5 and data[0] == 2:  # v2
+        return ({0} if data[2] & 0x80 else set()) | {i + 1 for i in range(4) if data[2] & (2 << i)}
+    return None
+
+
+def find_device(sysfs="/sys/class/hidraw"):
+    """Returns (path, model) of the display, or None."""
+    fallback = None
+    for node in sorted(glob.glob(f"{sysfs}/hidraw*")):
+        try:
+            with open(f"{node}/device/uevent") as f:
+                uevent = dict(l.strip().split("=", 1) for l in f if "=" in l)
+            _, vendor, product = (int(v, 16) for v in uevent["HID_ID"].split(":"))
+            if vendor != VENDOR or product not in PRODUCTS:
+                continue
+            with open(f"{node}/device/report_descriptor", "rb") as f:
+                descriptor = f.read()
+        except (OSError, KeyError, ValueError):
+            continue
+        found = (f"/dev/{os.path.basename(node)}", PRODUCTS[product])
+        if b"\x85\x03" in descriptor:  # has report id 3, the picture
+            return found
+        fallback = fallback or found
+    return fallback
+
+
+class Display:
+    """The connection to the display. Reopened when it has been unplugged."""
+
+    RETRY = 2
+
+    def __init__(self, path=None):
+        self.path = path
+        self.fd = None
+        self.last_error = None
+        self.next_try = 0
+        self.sent, self.sent_at = None, 0
+
+    def open(self):
+        if self.fd is None and time.monotonic() >= self.next_try:
+            self.next_try = time.monotonic() + self.RETRY
+            try:
+                found = (self.path, "chosen device") if self.path else find_device()
+                if not found:
+                    raise OSError("no G15 display found, waiting for one")
+                self.fd = os.open(found[0], os.O_RDWR | os.O_NONBLOCK)
+                self.sent = self.last_error = None
+                log(f"Using {found[0]} ({found[1]})")
+            except OSError as error:
+                self.fail(error)
+        return self.fd is not None
+
+    def fail(self, error):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        if str(error) != self.last_error:
+            self.last_error = str(error)
+            log(f"Error: {error}")
+
+    def send(self, canvas):
+        # An unchanged picture is still sent once a second, so that it comes
+        # back after suspend.
+        data = canvas.report()
+        now = time.monotonic()
+        if self.fd is None or (data == self.sent and now - self.sent_at < 1):
+            return
+        try:
+            if os.write(self.fd, data) != len(data):
+                raise OSError("the whole picture was not sent")
+            self.sent, self.sent_at = data, now
+        except OSError as error:
+            self.fail(error)
+
+    def read(self, timeout):
+        """Waits up to timeout seconds. Returns an input report or None."""
+        if self.fd is None:
+            time.sleep(timeout)
+            return None
+        try:
+            if not select.select([self.fd], [], [], timeout)[0]:
+                return None
+            data = os.read(self.fd, 64)
+            if not data:
+                raise OSError("the display was disconnected")
+            return data
+        except BlockingIOError:
+            return None
+        except OSError as error:
+            self.fail(error)
+            return None
+
+    def close(self):
+        if self.fd is not None:
+            self.send(Canvas())  # blank picture
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+def run(app, display):
+    next_tick = 0
+    try:
+        while True:
+            if display.open():
+                display.send(app.draw())
+            else:
+                app.buttons(set())
+            data = display.read(max(0, next_tick - time.monotonic()))
+            down = parse_buttons(data) if data else None
+            if down is not None:
+                app.buttons(down)
+            if time.monotonic() >= next_tick:
+                next_tick = time.monotonic() + TICK
+                app.update()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        display.close()
+
+
+def stop(*_):
+    raise SystemExit(0)
+
+
+def seconds(text):
+    value = float(text)
+    if not 0.1 <= value <= 3600:
+        raise argparse.ArgumentTypeError("must be between 0.1 and 3600")
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Stats, music and a clock on the Logitech G15 display")
+    parser.add_argument("--config", default=CONFIG_PATH, help=f"settings file ({CONFIG_PATH})")
+    parser.add_argument("--interval", type=seconds, default=1.0, help="seconds between measurements (1)")
+    parser.add_argument("--device", help="such as /dev/hidraw3; found automatically otherwise")
+    parser.add_argument("--find", action="store_true", help="print the display that is found and exit")
+    parser.add_argument("--preview", action="store_true", help="print all pages in the terminal and exit")
+    parser.add_argument("--test-sound", action="store_true", help="play the timer's sound once and exit")
+    args = parser.parse_args()
+    if args.find:
+        found = find_device()
+        if not found:
+            sys.exit("No G15 display found (looked for USB 046d:c222 and 046d:c227).")
+        print(*found)
+        return
+    # As a system service there is no session environment, but the session's
+    # sockets are in this place once the user has logged in.
+    runtime = os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
+    if args.test_sound:
+        volume = Config(args.config).sound_volume
+        print(f"Volume: {volume:g}")
+        if not play_sound(volume):
+            sys.exit(f"Could not play {SOUND} with pw-play.")
+        return
+    app = App(Config(args.config), args.interval)
+    if args.preview:
+        for app.current in app.names:
+            for view in range(4 if app.current == "system" else 1):
+                if app.current == "system":
+                    app.page.press(view)
+                app.update()
+                time.sleep(max(1.5, args.interval))
+                app.update()
+                print(f"{app.current}\n{app.draw().ascii()}\n")
+        return
+    signal.signal(signal.SIGTERM, stop)
+    run(app, Display(args.device))
+
+
+if __name__ == "__main__":
+    main()

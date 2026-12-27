@@ -1,0 +1,4 @@
+# Access to the display of the Logitech G15 (v1 c222, v2 c227)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c222|c227", GROUP="input", MODE="0660", TAG+="uaccess"
+# Turn the display's backlight on at full brightness when plugged in (0-2)
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="g15::lcd_backlight", ATTR{brightness}="2"
